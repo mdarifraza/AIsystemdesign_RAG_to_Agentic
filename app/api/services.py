@@ -1,0 +1,528 @@
+"""
+Services: what the API DOES, with no HTTP in sight.
+
+    routes  ──receive──►  services  ──receive──►  providers
+    (HTTP: parse,          (the work: run the       (OpenAI, embeddings,
+     validate, respond)     graph, ingest files)     the vector store)
+
+A route never builds an LLM or opens a database: it is handed a service (deps.py).
+A service never builds its providers: it is handed them here, in build_services().
+That is dependency injection, and it is why the tests can run the whole API with a
+fake LLM and an in-memory vector store: they hand in different providers.
+
+Section 11: every method that reads or changes data takes the USER (None = AUTH=off).
+The rules of what a user may see are in app/auth/access.py; the services apply them.
+"""
+
+import logging
+import threading
+import typing
+import uuid
+from collections import Counter
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+
+from langchain_core.documents import Document
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.vectorstores import VectorStore
+
+from app.api.errors import ApiError
+from app.api.schemas import (
+    ChatOptions,
+    ChatRequest,
+    ChatResponse,
+    CitationOut,
+    DocumentInfo,
+    DocumentList,
+    FileResult,
+    GraphEdge,
+    GraphInfo,
+    Job,
+    MemoryOut,
+    Message,
+    PromptInfo,
+    ServerInfo,
+    SessionDetail,
+    SessionList,
+    SessionOut,
+    SourceOut,
+    StoredMessageOut,
+    UserOut,
+)
+from app.auth import User, UserStore, access_filter, allowed_routes, require_admin, scoped
+from app.config import ROOT, Orchestration, QueryTransform, RetrievalMode, Settings
+from app.generation.prompts import load_prompt, versions
+from app.generation.streaming import stream_graph
+from app.graph.builder import graph_from_store
+from app.guardrails import OutputGuard
+from app.ingestion.loaders import SUPPORTED
+from app.ingestion.metadata import source_label
+from app.ingestion.pipeline import image_folder, ingest
+from app.memory import ConversationMemory, Session, SessionNotFound
+from app.memory.context import count_tokens
+from app.memory.store import InMemorySessionStore
+from app.providers.embeddings import get_embeddings
+from app.providers.llm import get_llm
+from app.providers.vectorstore import (
+    clear_vector_store,
+    count_chunks,
+    delete_chunks,
+    get_vector_store,
+    stored_metadatas,
+)
+from app.retrieval.filters import python_filter
+from app.retrieval.reranker import available_rerankers
+
+log = logging.getLogger("documind.api")
+MISSING_KEY = "OPENAI_API_KEY is not set: copy .env.example to .env and add your key."
+
+
+# ---------------------------------------------------------------
+# Chat
+# ---------------------------------------------------------------
+class ChatService:
+    """Answer one message: all at once (answer) or piece by piece (stream)."""
+
+    def __init__(self, graph, make_graph: Callable[[dict], object] | None = None,
+                 defaults: ChatOptions | None = None, memory: ConversationMemory | None = None,
+                 database_tenant: str = "northwind",
+                 preview: Callable[[str], str] | None = None):
+        self.graph = graph  # built once at startup, shared by every request
+        self.preview = preview  # Section 14: the output guard, on the streamed preview
+        self.database_tenant = database_tenant  # Section 11: whose SQL_DATABASE it is
+        # Section 8: stored conversations. (Default: kept in RAM, never summarized.)
+        self.memory = memory or ConversationMemory(InMemorySessionStore())
+        # Section 7: a request may pick other retrieval options (ChatOptions).
+        # make_graph(overrides) builds a graph with them; each one is built once, kept,
+        # and shared by every later request that picks the same options.
+        self.make_graph, self.defaults = make_graph, defaults or ChatOptions()
+        self._graphs: dict[tuple, object] = {}
+        self._lock = threading.Lock()
+
+    def graph_for(self, request: ChatRequest):
+        """The default graph, or the one built for this request's options."""
+        chosen = request.options.overrides() if request.options else {}
+        default = self.defaults.overrides()
+        overrides = {k: v for k, v in chosen.items() if v != default.get(k)}  # real changes
+        if not overrides:
+            return self.graph
+        version = overrides.get("rag_prompt_version")
+        if version is not None and version not in ("latest", *versions("rag_answer")):
+            raise ApiError(422, "unknown_prompt_version",
+                           f"No prompt version {version!r}. See GET /info for the choices.")
+        if self.make_graph is None:
+            raise ApiError(400, "options_not_supported",
+                           "This server can't change retrieval options per request.")
+        key = tuple(sorted(overrides.items()))
+        with self._lock:  # two requests with new options at once: build only once
+            if key not in self._graphs:
+                try:
+                    self._graphs[key] = self.make_graph(overrides)
+                except RuntimeError as error:  # e.g. the cross-encoder extra isn't installed
+                    raise ApiError(400, "option_unavailable", str(error)) from error
+            return self._graphs[key]
+
+    def history(self, request: ChatRequest, user: User | None = None) -> list:
+        """The conversation so far: from the session (Section 8) or sent by the client."""
+        if request.session_id is None:
+            roles = {"user": HumanMessage, "assistant": AIMessage}
+            return [roles[m.role](m.content) for m in request.history]
+        if request.history:
+            raise ApiError(422, "history_and_session",
+                           "Send a session_id or a history, not both: the session has the "
+                           "history.")
+        return self.memory.history(self.session(request.session_id, user))
+
+    def session(self, session_id: str, user: User | None = None) -> Session:
+        return load_own_session(self.memory, session_id, user,
+                                "create one with POST /sessions.")
+
+    def initial_state(self, request: ChatRequest, user: User | None = None) -> dict:
+        state = {"question": request.message, "history": self.history(request, user)}
+        # Section 11: the user's filters + their scope (tenant, groups). AUTH=off: as is.
+        filters = scoped(request.filters.as_dict() if request.filters else None, user)
+        if filters:
+            state["filters"] = filters
+        routes = allowed_routes(user, self.database_tenant)
+        if routes is not None:
+            state["routes"] = routes
+        return state
+
+    @staticmethod
+    def to_response(result: dict) -> ChatResponse:
+        """The graph's final state → the public ChatResponse (only what clients need)."""
+        sources = []
+        for number, doc in enumerate(result.get("documents") or [], start=1):
+            meta, page = doc.metadata, doc.metadata.get("page")
+            score = meta.get("rerank_score")  # set by the reranker (Section 4)
+            origin = meta.get("origin", "documents")  # Section 9: or "web", "database"
+            sources.append(SourceOut(
+                number=number, source=str(meta.get("source", "unknown")),
+                label=source_label(meta), section=meta.get("section"),
+                page=page + 1 if isinstance(page, int) else None,
+                text=doc.page_content, relevance=float(score) if score is not None else None,
+                origin=origin, url=meta.get("source") if origin == "web" else None,
+                content_type=meta.get("content_type", "text"),  # Section 10
+                image=meta.get("image"), suspicious=meta.get("suspicious")))
+        return ChatResponse(
+            answer=result.get("answer", ""),
+            route=result.get("route", "documents"),
+            answerable=result.get("answerable", True),
+            citations=[CitationOut(**c) for c in result.get("citations") or []],
+            sources=sources,
+            queries=result.get("queries") or [],
+            actions=result.get("actions") or [],
+            sql=result.get("sql") or None,
+            warnings=result.get("warnings") or [],
+            blocked=(result.get("guard") or {}).get("blocked"),
+        )
+
+    def remember(self, request: ChatRequest, response: ChatResponse) -> ChatResponse:
+        """Save the finished turn to its session, if it has one."""
+        if request.session_id:
+            self.memory.remember(request.session_id, request.message, response.answer)
+            response.session_id = request.session_id
+        return response
+
+    def compact(self, request: ChatRequest) -> None:
+        """Summarize a long conversation. Runs AFTER the response is sent (a background
+        task), so nobody waits for it. If it fails, the next turn simply tries again."""
+        if request.session_id:
+            try:
+                self.memory.compact(request.session_id)
+            except Exception:
+                log.exception("summarizing session %s failed", request.session_id[:8])
+
+    def answer(self, request: ChatRequest, user: User | None = None) -> ChatResponse:
+        graph = self.graph_for(request)
+        result = graph.invoke(self.initial_state(request, user))
+        return self.remember(request, self.to_response(result))
+
+    def stream(self, request: ChatRequest,
+               user: User | None = None) -> Iterator[tuple[str, dict]]:
+        """(event name, data) pairs: step… token… done. routes/chat.py sends them as SSE."""
+        # Not a generator itself: a bad option or an unknown session raises HERE, while
+        # the route can still answer with a 4xx status. Inside the stream it could only be
+        # an error event.
+        return self._events(self.graph_for(request), request,
+                            self.initial_state(request, user))
+
+    def _events(self, graph, request: ChatRequest, state: dict) -> Iterator[tuple[str, dict]]:
+        shown = ""
+        for event in stream_graph(graph, state, self.preview):
+            if event.kind == "step":
+                step = {"node": event.node}
+                if event.node == "route":  # which way it went: the UI says what comes next
+                    step["route"] = event.data.get("route")
+                if event.data.get("actions"):  # Section 9: "grade → 0 of 4 relevant"...
+                    step["actions"] = event.data["actions"]
+                yield "step", step
+            elif event.kind == "text" and event.data.startswith(shown):
+                yield "token", {"text": event.data[len(shown):]}  # only the new characters
+                shown = event.data
+            elif event.kind == "done":
+                # Saved only once the answer is complete: a failed turn isn't remembered
+                response = self.remember(request, self.to_response(event.data))
+                yield "done", response.model_dump()
+
+
+# ---------------------------------------------------------------
+# Sessions (Section 8): the conversations ChatService remembers
+# ---------------------------------------------------------------
+def owner_id(user: User | None) -> str:
+    return user.id if user else ""
+
+
+def load_own_session(memory: ConversationMemory, session_id: str, user: User | None,
+                     hint: str = "") -> Session:
+    """The session, if it is this user's. Someone else's answers 404, exactly like one that
+    doesn't exist: a 403 would confirm that the id is real."""
+    try:
+        session = memory.load(session_id)
+    except SessionNotFound:
+        session = None
+    if session is None or (user is not None and session.owner != user.id):
+        raise ApiError(404, "session_not_found", f"No session {session_id}" +
+                       (f": {hint}" if hint else "."))
+    return session
+
+
+class SessionService:
+    """Create, list, read and delete stored conversations. Shares ChatService's memory."""
+
+    def __init__(self, memory: ConversationMemory):
+        self.memory = memory
+
+    def create(self, title: str = "", user: User | None = None) -> SessionOut:
+        return self.out(self.memory.start(title, owner_id(user)))
+
+    def list(self, limit: int, user: User | None = None) -> SessionList:
+        owner = user.id if user else None  # AUTH=off: everyone's (there is one "everyone")
+        return SessionList(sessions=[self.out(s)
+                                     for s in self.memory.store.list(limit, owner=owner)])
+
+    def get(self, session_id: str, user: User | None = None) -> SessionDetail:
+        session = load_own_session(self.memory, session_id, user)
+        window = self.memory.history(session)  # exactly what the next prompt gets
+        roles = {"human": "user", "ai": "assistant"}
+        return SessionDetail(
+            **self.out(session).model_dump(),
+            messages=[StoredMessageOut(role=m.role, content=m.content, created_at=m.created_at)
+                      for m in session.messages],
+            memory=MemoryOut(
+                summary=session.summary, summarized=session.summarized,
+                window=[Message(role=roles[m.type], content=m.content)
+                        for m in window if m.type in roles],  # the summary is shown above
+                window_tokens=count_tokens(window), max_tokens=self.memory.max_tokens,
+                summarize_after=self.memory.summarize_after,
+                keep_recent=self.memory.keep_recent))
+
+    def delete(self, session_id: str, user: User | None = None) -> None:
+        load_own_session(self.memory, session_id, user)  # 404 unless it's theirs
+        if not self.memory.store.delete(session_id):
+            raise ApiError(404, "session_not_found", f"No session {session_id}.")
+
+    @staticmethod
+    def out(session: Session) -> SessionOut:
+        return SessionOut(id=session.id, title=session.title or "New conversation",
+                          created_at=session.created_at, updated_at=session.updated_at)
+
+
+# ---------------------------------------------------------------
+# Documents
+# ---------------------------------------------------------------
+class DocumentService:
+    """Accept uploads, ingest them in the background, and report progress."""
+
+    def __init__(self, vector_store: VectorStore, settings: Settings,
+                 llm: BaseChatModel | None = None):
+        self.vector_store, self.settings, self.llm = vector_store, settings, llm
+        self.upload_dir = ROOT / settings.upload_dir
+        self.max_bytes = settings.max_upload_mb * 1024 * 1024
+        # Jobs live in memory: lost on restart, and not shared between several server
+        # processes. Fine for one server; production keeps them in Redis or a database.
+        self.jobs: dict[str, Job] = {}
+        self.job_tenants: dict[str, str] = {}  # Section 11: only its tenant may see a job
+        self._lock = threading.Lock()  # the background thread and requests share self.jobs
+
+    def check(self, filename: str | None, size: int) -> str:
+        """Validate one upload; return the safe file name to store it under."""
+        # Path(...).name drops any folders: "../../app/config.py" becomes "config.py",
+        # so an upload can never be written outside upload_dir.
+        name = Path(filename or "").name
+        if not name:
+            raise ApiError(400, "missing_file_name", "Every uploaded file needs a name.")
+        if Path(name).suffix.lower() not in SUPPORTED:
+            raise ApiError(415, "unsupported_file_type",
+                           f"{name}: supported types are {', '.join(sorted(SUPPORTED))}.")
+        if size == 0:
+            raise ApiError(400, "empty_file", f"{name} is empty.")
+        if size > self.max_bytes:
+            raise ApiError(413, "file_too_large",
+                           f"{name} is over the {self.settings.max_upload_mb} MB limit.")
+        return name
+
+    def tenant(self, user: User | None) -> str:
+        return user.tenant if user else self.settings.default_tenant
+
+    def check_upload(self, user: User | None, group: str) -> None:
+        """Section 11: only a tenant's admins add documents, to a group they belong to."""
+        require_admin(user)
+        if user is not None and group not in user.can_read():
+            raise ApiError(403, "forbidden", f"You are not in the group {group!r}: you "
+                                             "could upload to it, but never read it back.")
+
+    def save(self, name: str, content: bytes, user: User | None = None) -> Path:
+        folder = self.upload_dir / self.tenant(user)  # Section 11: a folder per tenant
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / name
+        path.write_bytes(content)  # same name again = replace (and re-ingest) the file
+        return path
+
+    def create_job(self, names: list[str], user: User | None = None) -> Job:
+        job = Job(id=uuid.uuid4().hex, status="queued",
+                  files=[FileResult(name=name) for name in names])
+        with self._lock:
+            self.jobs[job.id] = job
+            self.job_tenants[job.id] = self.tenant(user)
+        return job
+
+    def run_job(self, job_id: str, paths: list[Path], group: str = "everyone") -> None:
+        """Ingest each file. Runs after the response is sent (a FastAPI background task)."""
+        job, tenant = self.jobs[job_id], self.job_tenants[job_id]
+        job.status = "running"
+        for result, path in zip(job.files, paths, strict=True):
+            try:
+                result.chunks = ingest(path, self.vector_store, self.settings, self.llm,
+                                       tenant=tenant, group=group)
+                job.chunks += result.chunks
+            except Exception:  # one bad file must not stop the others
+                log.exception("ingesting %s failed (job %s)", path.name, job_id)
+                result.error = "Could not read or store this file."
+        job.status = "failed" if all(f.error for f in job.files) else "done"
+
+    def get_job(self, job_id: str, user: User | None = None) -> Job:
+        with self._lock:
+            job = self.jobs.get(job_id)
+            if job is not None and self.job_tenants[job_id] != self.tenant(user):
+                job = None  # another tenant's job: as if it didn't exist
+        if job is None:
+            raise ApiError(404, "job_not_found", f"No ingestion job with id {job_id}.")
+        return job
+
+    def list_documents(self, user: User | None = None) -> DocumentList:
+        """The files this user can search (AUTH=off: all of them), with their group."""
+        metadatas = stored_metadatas(self.vector_store)
+        if user is not None:
+            visible = python_filter(access_filter(user))
+            metadatas = [m for m in metadatas if visible(Document(page_content="", metadata=m))]
+        counts = Counter((m.get("source", "unknown"), m.get("group")) for m in metadatas)
+        return DocumentList(
+            documents=[DocumentInfo(source=s, chunks=n, group=g)
+                       for (s, g), n in sorted(counts.items(), key=lambda kv: str(kv[0]))],
+            total_chunks=sum(counts.values()))
+
+    def count(self) -> int:
+        return count_chunks(self.vector_store)
+
+    def clear(self, user: User | None = None) -> None:
+        """Delete every chunk (AUTH=on: every chunk OF THE TENANT, admins only).
+        (The uploaded files stay in upload_dir.)"""
+        if user is None:
+            clear_vector_store(self.vector_store)
+            return
+        require_admin(user)
+        delete_chunks(self.vector_store, {"tenant": user.tenant})
+
+    def image_path(self, name: str, user: User | None = None) -> Path:
+        """Section 10: a picture taken from a document at ingestion (IMAGE_DIR).
+        Section 11: only from the user's tenant's folder."""
+        image_dir = image_folder(self.settings, self.tenant(user)).resolve()
+        path = (image_dir / Path(name).name).resolve()  # .name: never outside image_dir
+        if path.suffix.lower() != ".png" or not path.is_file() or path.parent != image_dir:
+            raise ApiError(404, "image_not_found", f"No image named {name}.")
+        return path
+
+
+# ---------------------------------------------------------------
+# Wiring: providers → services, once, at startup
+# ---------------------------------------------------------------
+@dataclass
+class Services:
+    settings: Settings
+    chat: ChatService
+    documents: DocumentService
+    users: UserStore | None = None  # Section 11: AUTH=on only
+
+    @property
+    def sessions(self) -> SessionService:
+        return SessionService(self.chat.memory)  # the same memory the chat uses
+
+
+def build_services(settings: Settings, llm: BaseChatModel | None = None,
+                   vector_store: VectorStore | None = None,
+                   memory: ConversationMemory | None = None,
+                   users: UserStore | None = None) -> Services:
+    """Create the providers (unless given: tests pass fakes), then the services."""
+    if llm is None and settings.openai_api_key is None:
+        # Fail at startup with a clear message, not at the first question with a traceback
+        raise RuntimeError(MISSING_KEY)
+    llm = llm or get_llm(settings)
+    if vector_store is None:
+        vector_store = get_vector_store(settings, get_embeddings(settings))
+    memory = memory or ConversationMemory.from_settings(settings, llm)  # SESSION_STORE
+
+    def make_graph(overrides: dict):
+        """The same store and LLM, other retrieval settings (a request's ChatOptions)."""
+        return graph_from_store(vector_store, llm, settings.model_copy(update=overrides))
+
+    if users is None and settings.auth == "on":
+        users = UserStore.from_settings(settings)  # USERS_DB
+
+    return Services(
+        settings=settings,
+        chat=ChatService(graph_from_store(vector_store, llm, settings), make_graph,
+                         defaults=default_options(settings), memory=memory,
+                         database_tenant=settings.default_tenant,
+                         preview=OutputGuard.from_settings(settings).preview
+                         if settings.output_guard else None),
+        documents=DocumentService(vector_store, settings, llm),
+        users=users,
+    )
+
+
+def default_options(settings: Settings) -> ChatOptions:
+    return ChatOptions(**{name: getattr(settings, name) for name in ChatOptions.model_fields})
+
+
+def session_store_label(s: Settings) -> str:
+    """Where conversations are kept, for display: no passwords (postgres_url has one)."""
+    where = {"memory": "in RAM: lost on restart", "sqlite": s.sqlite_path,
+             "redis": f"{s.redis_url.split('@')[-1]} · TTL {s.session_ttl_days} days",
+             "postgres": "server"}[s.session_store]
+    return f"{s.session_store} ({where})"
+
+
+def server_info(services: Services, version: str) -> ServerInfo:
+    """GET /info: the settings, the choices, the prompts and the graph's shape."""
+    s = services.settings
+    where = s.qdrant_url if s.vector_store == "qdrant" and s.qdrant_url else "local folder"
+    graph = services.chat.graph.get_graph()
+    return ServerInfo(
+        version=version,
+        settings={
+            "llm_model": s.llm_model, "embedding_model": s.embedding_model,
+            "vector_store": f"{s.vector_store} ({where})", "collection": s.collection_name,
+            "chunking": f"{s.chunk_strategy} · size {s.chunk_size} · overlap {s.chunk_overlap}",
+            "contextual_chunks": s.contextual_chunks,
+            "top_k": str(s.top_k), "fetch_k": str(s.fetch_k),
+            "min_relevance": f"{s.min_relevance:g}", "upload_dir": s.upload_dir,
+            "session_store": session_store_label(s),
+            "memory": f"{s.history_max_tokens} tokens · summarize after {s.summarize_after} "
+                      f"· keep {s.keep_recent}",
+            "web_search": s.web_search + (f" · {s.web_results} pages" if s.web_search != "off"
+                                          else ""),
+            "sql_database": s.sql_database or "off",
+            "corrective": f"grade passages · {s.max_retries} retry · then the web"
+                          if s.web_search != "off" else f"grade passages · {s.max_retries} retry",
+            "agent_max_steps": str(s.agent_max_steps),
+            "pdf_parser": s.pdf_parser,  # Section 10
+            "image_descriptions": s.image_descriptions + (
+                f" ({s.vision_model or s.llm_model})" if s.image_descriptions == "llm" else ""),
+            "auth": (f"on · tokens last {s.jwt_minutes} min · the database belongs to "
+                     f"{s.default_tenant}") if s.auth == "on" else "off (one company)",
+            "guardrails": (f"input {s.input_guard} · documents {s.scan_documents} · output "  # 14
+                           + (f"on · grounding {s.grounding_check}" if s.output_guard
+                              else "off")
+                           + (" · NeMo output check" if s.nemo_output_check else "")),  # 14b
+        },
+        defaults=services.chat.defaults,
+        choices={
+            "retrieval_mode": list(typing.get_args(RetrievalMode)),
+            "reranker": available_rerankers(),  # cross-encoder only if its extra is installed
+            "query_transform": list(typing.get_args(QueryTransform)),
+            "rag_prompt_version": ["latest", *versions("rag_answer")],
+            "orchestration": list(typing.get_args(Orchestration)),
+        },
+        prompts=[PromptInfo(version=p.version, description=p.description,
+                            system=p.system, human=p.human)
+                 for p in (load_prompt("rag_answer", v) for v in versions("rag_answer"))],
+        graph=GraphInfo(nodes=list(graph.nodes),
+                        edges=[GraphEdge(source=e.source, target=e.target,
+                                         conditional=e.conditional) for e in graph.edges]),
+        supported_types=sorted(SUPPORTED),
+        max_upload_mb=s.max_upload_mb,
+        api_key_required=s.api_key is not None or s.auth == "on",
+        auth=s.auth,
+    )
+
+
+def user_out(user: User | None, settings: Settings) -> UserOut:
+    """Section 11: GET /me. AUTH=off: one local user who may do everything."""
+    if user is None:
+        return UserOut(id="local", tenant=settings.default_tenant, name="local", role="admin",
+                       groups=["everyone"], database=True)
+    return UserOut(id=user.id, tenant=user.tenant, name=user.name, role=user.role,
+                   groups=user.can_read(), database=user.tenant == settings.default_tenant)
