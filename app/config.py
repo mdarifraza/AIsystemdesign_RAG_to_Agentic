@@ -1,0 +1,200 @@
+"""
+All settings live here, in ONE place.
+
+Values come from environment variables or the .env file in the project root.
+No other module reads os.environ directly. They all do:
+
+    from app.config import get_settings
+    settings = get_settings()
+"""
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import SecretStr, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ROOT = Path(__file__).resolve().parents[1]  # the project folder
+
+# The retrieval options a request may pick (Section 7: the UI sends them to the API).
+# Named once here, so the settings and the API's schemas can never disagree.
+RetrievalMode = Literal["vector", "hybrid"]
+RerankerName = Literal["none", "llm", "cross-encoder"]
+QueryTransform = Literal["none", "rewrite", "multi-query", "hyde", "decompose"]
+# Section 8: where conversations are kept.
+SessionStoreName = Literal["memory", "sqlite", "redis", "postgres"]
+# Section 9: who decides the steps (we do: a workflow; the LLM does: an agent),
+# and where the web search goes.
+Orchestration = Literal["workflow", "agent"]
+WebSearchName = Literal["off", "duckduckgo", "tavily"]
+# Section 10: how PDFs are read, and whether images are described by a vision model.
+PdfParser = Literal["text", "layout"]
+ImageDescriptions = Literal["off", "llm"]
+# Section 11: who may use the API, and see what.
+AuthMode = Literal["off", "on"]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=ROOT / ".env", env_file_encoding="utf-8", extra="ignore"
+    )
+
+    app_name: str = "DocuMind"
+
+    # ---- OpenAI ----
+    # SecretStr hides the key when printed or logged: it shows '**********'.
+    openai_api_key: SecretStr | None = None
+    llm_model: str = "gpt-4o-mini"
+    temperature: float = 0.0
+    embedding_model: str = "text-embedding-3-small"
+
+    # ---- Vector store ----
+    vector_store: Literal["chroma", "qdrant"] = "chroma"  # which database to use
+    collection_name: str = "documind"  # a "table" of vectors inside the database
+    chroma_path: str = "storage/chroma"  # Chroma: folder, relative to the project
+    qdrant_url: str | None = None  # Qdrant server, e.g. http://localhost:6333
+    qdrant_api_key: SecretStr | None = None  # Qdrant Cloud only
+    qdrant_path: str = "storage/qdrant"  # Qdrant without a server: folder on disk
+
+    # ---- Ingestion ----
+    # How documents are cut into chunks: "fixed", "recursive" or "markdown" (by section).
+    chunk_strategy: Literal["fixed", "recursive", "markdown"] = "markdown"
+    chunk_size: int = 800  # max characters per chunk
+    chunk_overlap: int = 150  # characters shared by neighbouring chunks
+    # Contextual chunks: "off", "headers" (prepend title + section, free)
+    # or "llm" (the LLM writes a one-line context per chunk, costs one call per chunk).
+    contextual_chunks: Literal["off", "headers", "llm"] = "off"
+
+    # ---- Retrieval ----
+    top_k: int = 4  # chunks that finally reach the LLM
+    retrieval_mode: RetrievalMode = "hybrid"  # hybrid = vectors + BM25 keywords
+    fetch_k: int = 20  # candidates fetched per search, before reranking cuts them to top_k
+    # Reranker: "none", "llm" (OpenAI scores the candidates) or "cross-encoder" (a local
+    # model, needs `uv sync --extra rerank`).
+    reranker: RerankerName = "llm"
+    cross_encoder_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    # How the question is turned into search queries before searching.
+    query_transform: QueryTransform = "rewrite"
+    parent_context: bool = False  # send the whole section around each hit, not just the chunk
+
+    # ---- Generation ----
+    # Which prompts/rag_answer.<version>.yaml writes the answers: "latest", "v1", "v2"...
+    rag_prompt_version: str = "latest"
+    # With RERANKER=llm: if even the best chunk scores below this (0-10), reply
+    # "I don't know" without asking the LLM to answer.
+    min_relevance: float = 3.0
+
+    # ---- API (Section 6) ----
+    # If set, every /chat, /documents and /jobs request must send it in the X-API-Key header.
+    api_key: SecretStr | None = None
+    max_upload_mb: int = 10  # bigger uploads are refused with 413
+    upload_dir: str = "data/uploads"  # where uploaded files are kept, relative to the project
+
+    # ---- Memory (Section 8) ----
+    # Where conversations are kept:
+    #   memory    in the server process: gone when it restarts (tests, quick demos)
+    #   sqlite    a file on disk (sqlite_path): survives restarts, no server to run
+    #   redis     a Redis server (redis_url): fast, shared by several API servers, and
+    #             old conversations expire on their own. Needs `uv sync --extra redis`
+    #   postgres  a Postgres server (postgres_url): durable and queryable, like the rest
+    #             of a company's data. Needs `uv sync --extra postgres`
+    session_store: SessionStoreName = "sqlite"
+    sqlite_path: str = "storage/sessions.db"  # relative to the project
+    redis_url: str = "redis://localhost:6379/0"
+    session_ttl_days: int = 30  # redis: a conversation untouched this long is deleted
+    # postgresql://user:password@localhost:5432/documind (a secret: it holds a password)
+    postgres_url: SecretStr | None = None
+    # Context engineering: how much of a conversation goes into each prompt.
+    history_max_tokens: int = 1500  # the conversation's budget in a prompt (about 1,100 words)
+    summarize_after: int = 10  # this many messages not yet summarized → summarize the oldest
+    keep_recent: int = 4  # ...but always keep the latest messages word for word
+
+    # ---- Agentic RAG (Section 9) ----
+    # Who decides the steps:
+    #   workflow  WE do, in the graph: route → search → grade → retry or fall back
+    #   agent     the LLM does: it calls tools (documents, web, database) in a loop (ReAct)
+    orchestration: Orchestration = "workflow"
+    # Corrective RAG: grade the passages before answering (one LLM call). None relevant →
+    # search again with a new query, then fall back to the web. false = Section 8's flow.
+    grade_documents: bool = True
+    max_retries: int = 1  # new searches of the documents before falling back
+    # Web search: off | duckduckgo (free, no key) | tavily (needs TAVILY_API_KEY).
+    # The router sends questions about the outside world there, and corrective RAG falls
+    # back to it. Questions then leave the company: turn it off if they must not.
+    web_search: WebSearchName = "duckduckgo"
+    tavily_api_key: SecretStr | None = None
+    web_results: int = 4  # pages per web search
+    # The company database for the "database" route: SQLite, opened READ-ONLY. Created
+    # from data/database/northwind.sql the first time. Empty = no database route.
+    sql_database: str = "storage/northwind.db"
+    sql_max_rows: int = 50  # a query returns at most this many rows
+    agent_max_steps: int = 6  # agent: at most this many rounds of tool calls
+
+    # ---- Multi-modal (Section 10) ----
+    # How PDF pages are read:
+    #   text    Section 2: pypdf's plain text. A table comes out as loose words and numbers
+    #   layout  pdfplumber finds the tables: each becomes a Markdown table, stored as its
+    #           own chunk (never cut mid-row), with its caption
+    pdf_parser: PdfParser = "layout"
+    # Images (charts, diagrams, scans) in PDFs, and .png / .jpg files:
+    #   off     skipped: whatever is only in a picture can't be found
+    #   llm     a vision model describes each image in words; the description is embedded
+    #           and searched like any chunk. One call per image, at ingestion only
+    image_descriptions: ImageDescriptions = "llm"
+    vision_model: str = ""  # the model that reads images. Empty = LLM_MODEL (gpt-4o-mini can)
+    image_dir: str = "storage/images"  # where extracted images are kept, so the UI can show them
+
+    # ---- Users and tenants (Section 11) ----
+    # off  one company, no accounts: everyone sees every document (Sections 1-10).
+    #      API_KEY, if set, is the one shared key.
+    # on   every request is made by a USER of a TENANT (a customer company). A user sends
+    #      their own API key (X-API-Key) or a token from POST /auth/token (Bearer), and
+    #      only ever finds their tenant's chunks, in the groups they belong to.
+    #      Create users with:  uv run python -m app.cli users add ...
+    auth: AuthMode = "off"
+    users_db: str = "storage/users.db"  # users and the hashes of their API keys
+    # Signs the tokens (JWT, HS256). Anyone who has it can sign in as anyone: a secret, at
+    # least 32 characters. Make one:  uv run python -m app.cli users secret
+    jwt_secret: SecretStr | None = None
+    jwt_minutes: int = 30  # a token works this long; then the client asks for a new one
+    # The tenant the CLI ingests into and asks as, and the owner of SQL_DATABASE: only this
+    # tenant's users get the database route.
+    default_tenant: str = "northwind"
+
+    # ---- Evaluation (Section 12) ----
+    # The model that grades the answers in evals/ (LLM-as-judge). Empty = LLM_MODEL.
+    # A stronger model than the one answering makes a stricter, more reliable judge.
+    judge_model: str = ""
+
+    @model_validator(mode="after")
+    def check_memory(self) -> "Settings":
+        if not 0 < self.keep_recent < self.summarize_after:
+            raise ValueError("KEEP_RECENT must be at least 1 and below SUMMARIZE_AFTER")
+        if self.session_store == "postgres" and self.postgres_url is None:
+            raise ValueError("SESSION_STORE=postgres needs POSTGRES_URL")
+        return self
+
+    @model_validator(mode="after")
+    def check_agentic(self) -> "Settings":
+        if self.web_search == "tavily" and self.tavily_api_key is None:
+            raise ValueError("WEB_SEARCH=tavily needs TAVILY_API_KEY (or use duckduckgo)")
+        if self.max_retries < 0 or self.agent_max_steps < 1:
+            raise ValueError("MAX_RETRIES must be 0 or more, AGENT_MAX_STEPS 1 or more")
+        return self
+
+    @model_validator(mode="after")
+    def check_auth(self) -> "Settings":
+        if self.auth == "on":
+            secret = self.jwt_secret.get_secret_value() if self.jwt_secret else ""
+            if len(secret) < 32:
+                raise ValueError("AUTH=on needs JWT_SECRET: at least 32 random characters")
+        if self.jwt_minutes < 1:
+            raise ValueError("JWT_MINUTES must be 1 or more")
+        return self
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Create the settings once and reuse them everywhere (cached)."""
+    return Settings()
